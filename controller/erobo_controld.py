@@ -50,7 +50,9 @@ VERSION = "2.0.0"
 
 DEFAULT_SETTINGS = {
     "robot_name": "eRoBo 10",
-    "modbus": {"enabled": True, "port": 1502},
+    # watchdog_ms: PLC link supervision. Once a PLC writes any register the link is
+    # watched; losing it stops the robot (0 = disabled). See docs/PLC_INTEGRATION.md.
+    "modbus": {"enabled": True, "port": 1502, "watchdog_ms": 500},
     "mqtt": {"enabled": False, "host": "127.0.0.1", "port": 1883,
              "topic_prefix": "erobo", "interval_s": 1.0},
     "ui": {"default_theme": "dark"},
@@ -184,6 +186,7 @@ class Controller:
         self.loop = None            # asyncio loop (set in main)
         self.t_boot = time.time()
         self.mqtt = None
+        self.modbus = None          # ModbusServer (set in main when enabled)
         ws_bridge.EVENT_SINK = self.log_event
         sf = load_safety_file()
         if sf:
@@ -233,6 +236,41 @@ class Controller:
             self.events.bump("state_polls")
             await asyncio.sleep(0.02)     # 50 Hz: even a one-cycle e-stop pulse is recorded
 
+    # ---- PLC link watchdog -------------------------------------------------
+    async def watch_plc_link(self, period=0.05):
+        """Supervise the Modbus (PLC) link and stop the robot if it is lost.
+
+        Plain Modbus TCP has no link supervision of its own -- unlike PROFINET,
+        where the IO controller/device relationship provides it. Without this, a
+        crashed PLC or a pulled cable would leave the cell running with nothing
+        sequencing it. The ModbusServer arms a watchdog as soon as a PLC writes;
+        here we poll it at 20 Hz and, on the trip edge, drive the robot to a stop
+        via the existing command path (code 6 = E-STOP request) and raise an alarm.
+
+        The trip is edge-triggered: it fires once, and the watchdog re-arms
+        automatically when the PLC starts writing again.
+        """
+        was_tripped = False
+        while True:
+            try:
+                mb = self.modbus
+                if mb is not None:
+                    reason = mb.watchdog_check()
+                    if reason:
+                        self.log_event("alarm", "modbus", "PLC_LINK_LOST",
+                                       "PLC link watchdog tripped: %s -- stopping robot" % reason,
+                                       mb.watchdog_status())
+                        self.modbus_command(6, 0)          # E-STOP request (safe state)
+                        self.events.bump("plc_watchdog_trips")
+                        was_tripped = True
+                    elif was_tripped and mb.watchdog_status()["state"] == 1:
+                        self.log_event("info", "modbus", "PLC_LINK_OK",
+                                       "PLC link restored (watchdog re-armed)")
+                        was_tripped = False
+            except Exception as e:
+                self.log_event("warn", "modbus", "PLC_WD_FAIL", str(e))
+            await asyncio.sleep(period)
+
     # ---- Modbus command hook ----------------------------------------------
     def modbus_command(self, code, arg):
         try:
@@ -240,8 +278,15 @@ class Controller:
                 prog = PROGS.by_number(arg)
                 if not prog or not self.shm.read_state()["enabled"]:
                     return False
-                fut = asyncio.run_coroutine_threadsafe(self._start_program(prog), self.loop)
-                fut.result(timeout=2.0)
+                # NEVER block here: the Modbus server is asyncio, so this hook runs
+                # ON the event loop. Waiting on a future that must be completed BY
+                # that same loop deadlocks it until the timeout -- which stalls every
+                # other client and starves the PLC link watchdog. Schedule and return.
+                try:
+                    asyncio.get_running_loop()          # already on the loop
+                    self.loop.create_task(self._start_program(prog))
+                except RuntimeError:                    # called from another thread
+                    asyncio.run_coroutine_threadsafe(self._start_program(prog), self.loop)
                 return True
             if code == 2:
                 if ws_bridge._prog_task and not ws_bridge._prog_task.done():
@@ -371,6 +416,7 @@ class Api(BaseHTTPRequestHandler):
                     "counters": CTL.events.counters(),
                     "alarms_24h": CTL.events.alarm_summary(),
                     "programs": PROGS.list(),
+                    "plc_link": CTL.modbus.watchdog_status() if CTL.modbus else None,
                 })
             if path == "/api/v1/events":
                 return self._json(200, {"events": CTL.events.query(
@@ -591,14 +637,19 @@ async def amain(args):
     modbus = None
     mb_port = args.modbus_port if args.modbus_port is not None else int(st["modbus"]["port"])
     if st["modbus"]["enabled"] and mb_port > 0:
+        wd_ms = int(st["modbus"].get("watchdog_ms", 500))
         modbus = ModbusServer(args.host, mb_port,
-                              logger=lambda m: print("[controld] " + m))
+                              logger=lambda m: print("[controld] " + m),
+                              watchdog_ms=wd_ms)
         modbus.bind(get_state=lambda: CTL.shm.read_state(), get_io=lambda: CTL.shm.read_io(),
                     set_do=lambda i, v: CTL.shm.set_do(index=i, value=v),
                     set_speed=lambda f: CTL.shm.set_speed_override(f),
                     command=CTL.modbus_command,
                     get_prog=lambda: ws_bridge.PROGRAM_STATUS)
         await modbus.start()
+        CTL.modbus = modbus
+        print("[controld] PLC link watchdog: %s"
+              % ("%d ms" % wd_ms if wd_ms > 0 else "disabled"))
 
     # MQTT publisher (opt-in via settings)
     CTL.mqtt = MqttPublisher(CTL.settings, lambda: CTL.state(), CTL.log_event)
@@ -608,6 +659,8 @@ async def amain(args):
         asyncio.ensure_future(CTL.watch_alarms()),
         asyncio.ensure_future(CTL.mqtt.run()),
     ]
+    if modbus is not None:
+        tasks.append(asyncio.ensure_future(CTL.watch_plc_link()))
     print("[controld] eRoBo controller v%s ready (robot: %s)" % (VERSION, st["robot_name"]))
     try:
         await asyncio.gather(*tasks)

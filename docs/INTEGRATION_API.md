@@ -44,6 +44,7 @@ Legacy phone endpoints `/api/state` and `/api/cmd` remain for the mobile UI.
 | Coils (FC1/5/15) | 0–15 | digital outputs DO0–15 |
 | Discrete in (FC2) | 0–15 | digital inputs DI0–15 |
 | Input regs (FC4) | 0–12 | mode, enabled, e-stop, moving, progress‰, speed %, safety zone, safety code, stop-bits, prog running, prog cycles, uptime s, jitter µs |
+| | 13–15 | PLC link watchdog state (0 disarmed / 1 armed / 2 **tripped**), ms since last PLC write, connected clients |
 | | 16–27 | q1–6 [mrad], qd1–6 [mrad/s] |
 | | 28–33 | TCP x,y,z [0.1 mm], roll,pitch,yaw [mrad] |
 | | 34–47 | τ1–6 [0.1 Nm], TCP speed [mm/s], ext force [0.1 N], temp1–6 [0.1 °C] |
@@ -51,6 +52,12 @@ Legacy phone endpoints `/api/state` and `/api/cmd` remain for the mobile UI.
 | | 1 | command: 1 start prog(reg 2) · 2 stop · 3 enable · 4 disable · 5 reset · 6 E-STOP · 7/8 freedrive on/off |
 | | 2 | program number (1-based, creation order) |
 | | 3 | last command result (1 ok / 2 error) |
+| | 4 | PLC watchdog heartbeat — write every scan to arm/kick the link watchdog |
+| | 5 | link watchdog timeout [ms] (0 = disarm) |
+
+A PLC driving the cell **must** write the heartbeat (HR4): once armed, losing the
+link stops the robot. Cell program, ladder rungs and the safety boundary are in
+[`PLC_INTEGRATION.md`](PLC_INTEGRATION.md) and [`../plc/`](../plc/).
 
 ## 4. MQTT (opt-in, Settings)
 Publishes retained JSON state to `<prefix>/state` at the configured interval and

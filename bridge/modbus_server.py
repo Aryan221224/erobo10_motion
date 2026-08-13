@@ -18,6 +18,8 @@ INPUT REGISTERS (FC04), read-only, 16-bit:
     7  safety code (SafetyCode)  8  protective stop bits: b0 safety b1 contact b2 collision
     9  program running          10  program cycle count (running program)
     11 robot uptime [s, wraps]  12  loop jitter [us]
+    13 PLC link watchdog state: 0 disarmed, 1 armed/healthy, 2 TRIPPED (link lost)
+    14 ms since last PLC write (clamped to 32767)  15  PLC clients connected
     16..21  joint position q1..q6   [mrad, int16]
     22..27  joint velocity qd1..qd6 [mrad/s, int16]
     28..30  TCP position x,y,z      [0.1 mm, int16]
@@ -33,6 +35,18 @@ HOLDING REGISTERS (FC03 read / FC06, FC10 write):
        (self-clears to 0 after execution; result in holding reg 3)
     2  program number (1-based, creation order)
     3  last command result: 0 none, 1 ok, 2 error
+    4  PLC watchdog heartbeat -- the PLC writes this every scan (any value; an
+       incrementing counter is conventional). Writing ARMS and kicks the watchdog.
+    5  watchdog timeout [ms] (0 = disarm; clamped to 100..60000 when non-zero)
+
+PLC LINK WATCHDOG
+    Fieldbus profiles like PROFINET/PROFIsafe supervise the link for you; plain
+    Modbus TCP does not, so a PLC that crashes or has its cable pulled would
+    otherwise leave the cell running unsupervised. Once a PLC has written any
+    holding register (or coil) the watchdog ARMS: if no write arrives within the
+    timeout, or every PLC connection drops, the link is declared lost and the
+    controller drives the robot to a safe stop (see controller/erobo_controld.py).
+    The trip is edge-triggered -- it fires once and re-arms on the next PLC write.
 """
 import asyncio
 import math
@@ -42,6 +56,13 @@ import time
 EXC_ILLEGAL_FUNCTION = 0x01
 EXC_ILLEGAL_ADDRESS = 0x02
 EXC_ILLEGAL_VALUE = 0x03
+
+# PLC link watchdog states (mirrored in input register 13)
+WD_DISARMED = 0     # no PLC has written yet, or the PLC disarmed it (HR5 = 0)
+WD_ARMED = 1        # a PLC is driving the cell and the link is healthy
+WD_TRIPPED = 2      # link lost -> the controller has been told to stop the robot
+
+DEFAULT_WATCHDOG_MS = 500
 
 
 def _i16(v):
@@ -55,7 +76,7 @@ class ModbusServer:
        set_do(index, value), set_speed(frac), command(code, arg) -> bool
     """
 
-    def __init__(self, host="0.0.0.0", port=1502, logger=None):
+    def __init__(self, host="0.0.0.0", port=1502, logger=None, watchdog_ms=DEFAULT_WATCHDOG_MS):
         self.host, self.port = host, port
         self.log = logger or (lambda *a: None)
         self.get_state = lambda: {}
@@ -64,8 +85,14 @@ class ModbusServer:
         self.set_do = lambda i, v: None
         self.set_speed = lambda f: None
         self.command = lambda code, arg: False
-        self._hold = {0: 1000, 1: 0, 2: 0, 3: 0}
+        self._hold = {0: 1000, 1: 0, 2: 0, 3: 0, 4: 0, 5: int(watchdog_ms or 0)}
         self._server = None
+        # ---- PLC link watchdog ----
+        self.watchdog_ms = int(watchdog_ms or 0)   # configured default (settings.json)
+        self._wd_state = WD_DISARMED
+        self._last_plc_write = 0.0                 # monotonic ts of the last PLC write
+        self._clients = 0                          # currently connected Modbus clients
+        self._wd_seen_client = False               # a PLC has connected at least once
 
     def bind(self, get_state, get_io, set_do, set_speed, command, get_prog=None):
         self.get_state, self.get_io = get_state, get_io
@@ -97,6 +124,9 @@ class ModbusServer:
         regs[10] = int(prog.get("cycle", 0)) & 0xFFFF
         regs[11] = int(s.get("t", 0)) & 0xFFFF
         regs[12] = _i16(s.get("loop_jitter_us", 0))
+        regs[13] = int(self._wd_state)
+        regs[14] = min(32767, int(1000 * self.since_plc_write())) if self._wd_state else 0
+        regs[15] = int(self._clients)
         for i in range(6):
             regs[16 + i] = _i16(1000 * q[i]); regs[22 + i] = _i16(1000 * qd[i])
         regs[28] = _i16(10000 * tp[0]); regs[29] = _i16(10000 * tp[1]); regs[30] = _i16(10000 * tp[2])
@@ -112,20 +142,77 @@ class ModbusServer:
             self._hold[0] = max(50, min(1000, val))
             self.set_speed(self._hold[0] / 1000.0)
         elif addr == 1:
-            ok = self.command(val, self._hold.get(2, 0))
-            self._hold[3] = 1 if ok else 2
-            self._hold[1] = 0
+            # HR1 is a self-clearing trigger. A PLC routinely writes 0 to reset its
+            # own trigger bit (and FC16 block writes carry a 0 here) -- that is a
+            # no-op, not a rejected command, so it must not raise an error result.
+            if val == 0:
+                self._hold[1] = 0
+            else:
+                ok = self.command(val, self._hold.get(2, 0))
+                self._hold[3] = 1 if ok else 2
+                self._hold[1] = 0
         elif addr == 2:
             self._hold[2] = val
         elif addr == 3:
             self._hold[3] = val
+        elif addr == 4:
+            self._hold[4] = val          # heartbeat: value is irrelevant, the write is the signal
+        elif addr == 5:
+            self._hold[5] = 0 if val == 0 else max(100, min(60000, val))
+            if val == 0:                 # PLC explicitly handed control back -> disarm
+                self._wd_state = WD_DISARMED
         else:
             return False
         return True
 
+    # ---- PLC link watchdog -------------------------------------------------
+    def _kick_watchdog(self):
+        """Any PLC write proves the link is alive: arm (or re-arm) the watchdog."""
+        self._last_plc_write = time.monotonic()
+        if self._timeout_ms() > 0:
+            self._wd_state = WD_ARMED
+
+    def _timeout_ms(self):
+        return int(self._hold.get(5, 0) or 0)
+
+    def since_plc_write(self):
+        """Seconds since the last PLC write (0 if none yet)."""
+        return (time.monotonic() - self._last_plc_write) if self._last_plc_write else 0.0
+
+    def watchdog_check(self):
+        """Poll from the controller. Returns a reason string on the trip EDGE, else None.
+
+        Trips when the watchdog is armed and either no write arrived within the
+        timeout, or every PLC connection dropped (a pulled cable / crashed PLC is
+        detected immediately rather than after the timeout)."""
+        if self._wd_state != WD_ARMED:
+            return None
+        timeout = self._timeout_ms()
+        if timeout <= 0:
+            self._wd_state = WD_DISARMED
+            return None
+        if self._wd_seen_client and self._clients == 0:
+            self._wd_state = WD_TRIPPED
+            return "PLC connection dropped"
+        gap_ms = 1000.0 * self.since_plc_write()
+        if gap_ms > timeout:
+            self._wd_state = WD_TRIPPED
+            return "no PLC write for %d ms (limit %d ms)" % (gap_ms, timeout)
+        return None
+
+    def watchdog_status(self):
+        return {"state": self._wd_state,
+                "state_name": {WD_DISARMED: "disarmed", WD_ARMED: "armed",
+                               WD_TRIPPED: "tripped"}.get(self._wd_state, "?"),
+                "timeout_ms": self._timeout_ms(),
+                "since_write_ms": round(1000.0 * self.since_plc_write()),
+                "clients": self._clients}
+
     # ---- protocol ----------------------------------------------------------
     async def _client(self, reader, writer):
         peer = writer.get_extra_info("peername")
+        self._clients += 1
+        self._wd_seen_client = True
         self.log("modbus client connected %s" % (peer,))
         try:
             while True:
@@ -138,6 +225,7 @@ class ModbusServer:
         except (asyncio.IncompleteReadError, ConnectionResetError):
             pass
         finally:
+            self._clients = max(0, self._clients - 1)
             writer.close()
             self.log("modbus client disconnected %s" % (peer,))
 
@@ -146,6 +234,8 @@ class ModbusServer:
 
     def _pdu(self, pdu):
         fc = pdu[0]
+        if fc in (5, 6, 15, 16):        # any write from the PLC kicks the link watchdog
+            self._kick_watchdog()
         try:
             if fc in (1, 2):                     # coils / discrete inputs
                 addr, cnt = struct.unpack(">HH", pdu[1:5])
@@ -163,7 +253,7 @@ class ModbusServer:
                 addr, cnt = struct.unpack(">HH", pdu[1:5])
                 if cnt < 1 or cnt > 125:
                     return self._exc(fc, EXC_ILLEGAL_VALUE)
-                regs = self._input_regs() if fc == 4 else [self._hold.get(i, 0) for i in range(max(4, addr + cnt))]
+                regs = self._input_regs() if fc == 4 else [self._hold.get(i, 0) for i in range(max(6, addr + cnt))]
                 if addr + cnt > len(regs):
                     return self._exc(fc, EXC_ILLEGAL_ADDRESS)
                 body = b"".join(struct.pack(">H", regs[addr + i] & 0xFFFF) for i in range(cnt))

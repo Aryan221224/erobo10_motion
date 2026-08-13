@@ -1,0 +1,38 @@
+area,index,tag,direction,type,scaling,description
+input_register,0,IR_MODE,read,INT,-,robot mode: 0 idle 1 moving 2 stopping 3 estop 4 hold 5 freedrive
+input_register,1,IR_ENABLED,read,INT,-,drives enabled (0/1)
+input_register,2,IR_ESTOP,read,INT,-,emergency stop active (0/1)
+input_register,3,IR_MOVING,read,INT,-,robot in motion (0/1)
+input_register,4,IR_PROGRESS,read,INT,x1000,move progress per mille
+input_register,5,IR_SPEED_PCT,read,INT,%,applied speed override
+input_register,6,IR_SAFETY_ZONE,read,INT,-,active safety zone (0/1/2)
+input_register,7,IR_SAFETY_CODE,read,INT,-,safety code (SafetyCode enum)
+input_register,8,IR_STOPBITS,read,INT,bitfield,b0 safety b1 contact b2 self-collision
+input_register,9,IR_PROG_RUNNING,read,INT,-,program executing (cycle signal)
+input_register,10,IR_PROG_CYCLES,read,INT,-,completed cycles of running program
+input_register,11,IR_UPTIME_S,read,INT,s,robot uptime (wraps at 65535)
+input_register,12,IR_JITTER_US,read,INT,us,control-loop jitter (1 s max)
+input_register,13,IR_WD_STATE,read,INT,-,PLC link watchdog: 0 disarmed 1 armed 2 TRIPPED
+input_register,14,IR_WD_SINCE_MS,read,INT,ms,time since last PLC write
+input_register,15,IR_WD_CLIENTS,read,INT,-,connected Modbus clients
+input_register,16,IR_Q1,read,INT,mrad,joint 1 position
+input_register,17,IR_Q2,read,INT,mrad,joint 2 position
+input_register,18,IR_Q3,read,INT,mrad,joint 3 position
+input_register,19,IR_Q4,read,INT,mrad,joint 4 position
+input_register,20,IR_Q5,read,INT,mrad,joint 5 position
+input_register,21,IR_Q6,read,INT,mrad,joint 6 position
+input_register,28,IR_TCP_X,read,INT,0.1mm,TCP position X
+input_register,29,IR_TCP_Y,read,INT,0.1mm,TCP position Y
+input_register,30,IR_TCP_Z,read,INT,0.1mm,TCP position Z
+input_register,40,IR_TCP_SPEED,read,INT,mm/s,TCP speed
+input_register,41,IR_EXT_FORCE,read,INT,0.1N,external force magnitude
+holding_register,0,HR_SPEED,write,INT,x1000,speed override target (50..1000)
+holding_register,1,HR_COMMAND,write,INT,-,1 start 2 stop 3 enable 4 disable 5 reset 6 ESTOP 7/8 freedrive (self-clears)
+holding_register,2,HR_PROGNUM,write,INT,-,program number (1-based creation order)
+holding_register,3,HR_RESULT,read,INT,-,last command result: 0 none 1 ok 2 error
+holding_register,4,HR_HEARTBEAT,write,INT,-,write every scan to arm/kick the link watchdog
+holding_register,5,HR_WD_TIMEOUT,write,INT,ms,link watchdog timeout (0 = disarm)
+coil,0,DO0,write,BOOL,-,digital output 0 (e.g. gripper)
+coil,1,DO1,write,BOOL,-,digital output 1
+discrete_input,0,DI0,read,BOOL,-,digital input 0
+discrete_input,1,DI1,read,BOOL,-,digital input 1

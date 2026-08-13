@@ -814,7 +814,12 @@ async def handle(ws, shm, raw):
         if _nm and any(str(w.get("name", "")).strip().lower() == _nm.lower() for w in WP.list()):
             return await reply({"type": "waypoints", "waypoints": WP.list(), "exists": _nm,
                                 "message": "A waypoint named '%s' already exists" % _nm}, mid)
-        try: wp = WP.add(m.get("name", ""), q, pose)
+        _act = TCP.load()                                    # active TCP -> record its name if a real tool is applied
+        _ap = _act.get("pos", [0, 0, 0]); _aq = _act.get("quat", [1, 0, 0, 0])
+        _tool = (abs(_ap[0]) + abs(_ap[1]) + abs(_ap[2]) > 1e-6) or \
+                ((abs(_aq[0]) - 1.0) ** 2 + _aq[1] ** 2 + _aq[2] ** 2 + _aq[3] ** 2 > 1e-9)
+        _tcp_name = _act.get("name") if _tool else None
+        try: wp = WP.add(m.get("name", ""), q, pose, tcp=_tcp_name)
         except Exception as e: return await reply({"type": "error", "message": str(e)}, mid)
         return await reply({"type": "waypoints", "waypoints": WP.list(), "saved": wp["id"]}, mid)
     if cmd == "wp_update":

@@ -85,7 +85,7 @@ class WaypointStore:
         with self._lock:
             return self._read()
 
-    def add(self, name, q, pose=None):
+    def add(self, name, q, pose=None, tcp=None):
         q = [round(float(x), 6) for x in q][:6]
         if len(q) != 6:
             raise ValueError("waypoint needs 6 joint values")
@@ -96,7 +96,9 @@ class WaypointStore:
             while wid in existing: k += 1; wid = "wp%d_%d" % (base, k)   # guarantee unique id
             wp = {"id": wid,
                   "name": (str(name).strip() or "Waypoint %d" % (len(wps) + 1)),
-                  "q": q, "pose": _norm_pose(pose), "created": round(time.time(), 1)}
+                  "q": q, "pose": _norm_pose(pose),
+                  "tcp": (str(tcp).strip() or None) if tcp else None,   # active TCP name when saved (null = bare flange)
+                  "created": round(time.time(), 1)}
             wps.append(wp)
             self._write(wps)
             self._write_item(wp)

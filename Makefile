@@ -14,7 +14,7 @@ APPS  = control_node motion_planner ik_solver
 TOOLS = inject
 UTEST = test_fk test_ik test_traj test_safety
 
-.PHONY: all apps tools tests test test-ecat-mock clean
+.PHONY: all apps tools tests test test-ecat-mock test-integration test-plc clean
 all: apps tools tests
 apps:  $(APPS:%=$(BIN)/%)
 tools: $(TOOLS:%=$(BIN)/%)
@@ -41,6 +41,14 @@ $(BIN)/%: test/%.cpp $(HDRS) | $(BIN)
 
 test: tests
 	./$(BIN)/test_fk && ./$(BIN)/test_ik && ./$(BIN)/test_traj && ./$(BIN)/test_safety
+
+# Full-stack suites (boot the simulated control plane + controller themselves).
+test-integration: all
+	python3 test/integration_test.py
+
+# PLC <-> robot Modbus handshake: production cycle, safety interlock, link watchdog.
+test-plc: all
+	python3 test/plc_handshake_test.py
 
 # Offline build/run check of the EtherCAT node against the simulated-drive mock (no hardware,
 # no libethercat). Proves it compiles and that the angle controller converges to the setpoint.

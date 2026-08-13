@@ -34,7 +34,8 @@ sudo ./deploy/install.sh          # installs + enables systemd services
 ```
 See `docs/INSTALLATION.md` (commissioning), `docs/USER_MANUAL.md` (operation),
 `docs/SAFETY.md`, `docs/INTEGRATION_API.md` (WS/REST/Modbus/MQTT),
-`docs/TROUBLESHOOTING.md`, `docs/FAT_SAT.md` (acceptance tests).
+`docs/TROUBLESHOOTING.md`, `docs/FAT_SAT.md` (acceptance tests),
+`docs/PLC_INTEGRATION.md` (PLC cell integration + link watchdog).
 
 ## Repository map
 `core/include/erm/` header-only motion library (URDF-exact FK validated to 1.7 µm,
@@ -42,8 +43,9 @@ no-fail LM IK, jerk-limited S-curve PTP/LIN/CIRC/blended MoveP, RNEA dynamics +
 payload, contact detection, self-collision, safety monitor) · `apps/` real-time
 nodes (sim + EtherCAT CiA-402/DC driver) · `bridge/` + `controller/` the production
 controller service · `studio/` eRoBo Studio (Electron + React + TS; `dist/` is the
-served pendant build) · `robot/` URDF + STL meshes · `deploy/` installer, systemd,
-Docker, updater · `test/` unit + integration suites · `docs/` manuals & references.
+served pendant build) · `robot/` URDF + STL meshes · `plc/` IEC 61131-3 cell program
++ ladder rungs + Modbus tag table · `deploy/` installer, systemd, Docker, updater ·
+`test/` unit + integration suites · `docs/` manuals & references.
 
 ## Engineering notes
 The real-time plane is deliberately ROS-free (deterministic shared-memory IPC, like
