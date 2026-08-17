@@ -14,7 +14,8 @@ APPS  = control_node motion_planner ik_solver
 TOOLS = inject
 UTEST = test_fk test_ik test_traj test_safety
 
-.PHONY: all apps tools tests test test-ecat-mock test-integration test-plc clean
+.PHONY: all apps tools tests test test-ecat-mock test-integration test-plc \
+	test-impedance test-policy test-sysid test-learned clean
 all: apps tools tests
 apps:  $(APPS:%=$(BIN)/%)
 tools: $(TOOLS:%=$(BIN)/%)
@@ -41,6 +42,26 @@ $(BIN)/%: test/%.cpp $(HDRS) | $(BIN)
 
 test: tests
 	./$(BIN)/test_fk && ./$(BIN)/test_ik && ./$(BIN)/test_traj && ./$(BIN)/test_safety
+
+# ---- learned-assembly stack (docs/LEARNED_ASSEMBLY.md) ----
+# Phase 0: impedance control law
+test-impedance: | $(BIN)
+	$(CXX) $(CXXFLAGS) test/test_impedance.cpp -o $(BIN)/test_impedance $(LDFLAGS)
+	./$(BIN)/test_impedance
+
+# Phase 4: policy -> real-time guard (unit) and the full deployment path (end to end)
+test-policy: | $(BIN)
+	$(CXX) $(CXXFLAGS) test/test_policy_rt.cpp -o $(BIN)/test_policy_rt $(LDFLAGS)
+	./$(BIN)/test_policy_rt
+	python3 test/test_policy_bridge.py
+
+# Phase 2: system identification (cross-validates the Python model against the C++)
+test-sysid:
+	python3 test/test_sysid.py
+
+# Phase 1 gate + everything above
+test-learned: test-impedance test-sysid test-policy
+	python3 sim/isaac/validate_fk.py --oracle -n 2000
 
 # Full-stack suites (boot the simulated control plane + controller themselves).
 test-integration: all

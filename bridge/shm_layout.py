@@ -27,6 +27,12 @@ CMD_SET_CONTACT = 17
 CMD_SET_SIGN = 18
 CMD_PAUSE = 19
 CMD_RESUME = 20
+# v3: torque-mode compliance + learned-policy execution
+CMD_SET_IMPEDANCE = 21
+CMD_IMPEDANCE_ON = 22
+CMD_IMPEDANCE_OFF = 23
+CMD_POLICY_ON = 24
+CMD_POLICY_OFF = 25
 MAX_WP = 16
 JOINT_EFFORT = [281.0, 281.0, 140.0, 51.0, 51.0, 51.0]   # Nm, eRob avg-load max (142H120/110H120/80H100)
 MODE_NAMES = {0: "IDLE", 1: "MOVING", 2: "STOPPING", 3: "ESTOP", 4: "HOLD", 5: "FREEDRIVE"}
@@ -101,11 +107,33 @@ class IoRegion(ctypes.Structure):
                 ("di", u32), ("di_sim", u32), ("ao_cmd", f64 * 2), ("ao_state", f64 * 2), ("ai", f64 * 2)]
 
 
+class ImpedanceRegion(ctypes.Structure):
+    """v3: CST impedance-control parameters (mirrors erm::ImpedanceRegion)."""
+    _pack_ = 1
+    _fields_ = [("imp_seq", u32), ("mode", u32),
+                ("kp", f64 * 6), ("kd", f64 * 6), ("kx", f64 * 6), ("dx", f64 * 6),
+                ("k_null", f64), ("d_null", f64), ("q_posture", f64 * 6),
+                ("tau_frac", f64), ("lambda_", f64),
+                ("fric_fc", f64 * 6), ("fric_fv", f64 * 6),
+                ("fric_fs", f64 * 6), ("fric_vs", f64 * 6),
+                ("fric_eps", f64), ("fric_on", u32), ("clamped", u32)]
+
+
+class PolicyRegion(ctypes.Structure):
+    """v3: learned-policy setpoint stream (mirrors erm::PolicyRegion)."""
+    _pack_ = 1
+    _fields_ = [("pol_seq", u32), ("enabled", u32), ("seq_count", u32), ("_pad0", u32),
+                ("t_write", f64), ("delta_pose", f64 * 6), ("rate_hz", f64),
+                ("max_step", f64 * 6), ("watchdog_ms", f64),
+                ("rt_seq", u32), ("interventions", u32), ("clamped", u32), ("stale", u32)]
+
+
 class ShmBlock(ctypes.Structure):
     _pack_ = 1
     _fields_ = [("magic", u32), ("version", u32),
                 ("cmd", CmdRegion), ("ik", IkRegion), ("sp", SpRegion), ("st", StateRegion),
-                ("path", PathRegion), ("safety", SafetyRegion), ("io", IoRegion)]
+                ("path", PathRegion), ("safety", SafetyRegion), ("io", IoRegion),
+                ("imp", ImpedanceRegion), ("policy", PolicyRegion)]
 
 
 assert ctypes.sizeof(CmdRegion) == 256, ctypes.sizeof(CmdRegion)
@@ -115,7 +143,9 @@ assert ctypes.sizeof(StateRegion) == 716, ctypes.sizeof(StateRegion)
 assert ctypes.sizeof(PathRegion) == 944, ctypes.sizeof(PathRegion)
 assert ctypes.sizeof(SafetyRegion) == 424, ctypes.sizeof(SafetyRegion)
 assert ctypes.sizeof(IoRegion) == 72, ctypes.sizeof(IoRegion)
-assert ctypes.sizeof(ShmBlock) == 2700, ctypes.sizeof(ShmBlock)
+assert ctypes.sizeof(ImpedanceRegion) == 488, ctypes.sizeof(ImpedanceRegion)
+assert ctypes.sizeof(PolicyRegion) == 152, ctypes.sizeof(PolicyRegion)
+assert ctypes.sizeof(ShmBlock) == 3340, ctypes.sizeof(ShmBlock)
 
 SAFETY_CODE_NAMES = {0: "ok", 1: "safety plane", 2: "max reach", 3: "workspace floor",
                      4: "workspace ceiling", 5: "base keep-out", 6: "TCP overspeed",
@@ -348,6 +378,101 @@ class ShmClient:
 
     def set_speed_override(self, frac):
         return self.write_safety({"speed_override": float(frac)})
+
+    # ---- v3: impedance (CST torque) control ----
+    def read_impedance(self):
+        r = self.blk.imp
+        return dict(mode=int(r.mode),
+                    kp=[float(x) for x in r.kp], kd=[float(x) for x in r.kd],
+                    kx=[float(x) for x in r.kx], dx=[float(x) for x in r.dx],
+                    k_null=float(r.k_null), d_null=float(r.d_null),
+                    q_posture=[float(x) for x in r.q_posture],
+                    tau_frac=float(r.tau_frac), lam=float(r.lambda_),
+                    friction=dict(on=bool(r.fric_on), eps=float(r.fric_eps),
+                                  fc=[float(x) for x in r.fric_fc], fv=[float(x) for x in r.fric_fv],
+                                  fs=[float(x) for x in r.fric_fs], vs=[float(x) for x in r.fric_vs]),
+                    clamped=bool(r.clamped))
+
+    def write_impedance(self, cfg):
+        """Update impedance gains / friction parameters. Unspecified fields are kept.
+
+        Stiffness is per-axis in the TOOL frame for the Cartesian law: kx/dx are
+        [x, y, z, rx, ry, rz] with translation in N/m and rotation in Nm/rad.
+        """
+        r = self.blk.imp
+        e = int(r.imp_seq) & ~1
+        r.imp_seq = e | 1
+        def vec(name, dst, n):
+            v = cfg.get(name)
+            if v is None:
+                return
+            for i, x in enumerate(list(v)[:n]):
+                dst[i] = float(x)
+        vec("kp", r.kp, 6); vec("kd", r.kd, 6)
+        vec("kx", r.kx, 6); vec("dx", r.dx, 6)
+        vec("q_posture", r.q_posture, 6)
+        for k, attr in (("k_null", "k_null"), ("d_null", "d_null"),
+                        ("tau_frac", "tau_frac"), ("lam", "lambda_")):
+            if cfg.get(k) is not None:
+                setattr(r, attr, float(cfg[k]))
+        fr = cfg.get("friction")
+        if fr is not None:
+            vec2 = lambda name, dst: [dst.__setitem__(i, float(x))
+                                      for i, x in enumerate(list(fr.get(name) or [])[:6])]
+            vec2("fc", r.fric_fc); vec2("fv", r.fric_fv)
+            vec2("fs", r.fric_fs); vec2("vs", r.fric_vs)
+            if fr.get("eps") is not None:
+                r.fric_eps = float(fr["eps"])
+            r.fric_on = 1 if fr.get("on") else 0
+        r.imp_seq = (e | 1) + 1
+        return self.read_impedance()
+
+    def set_impedance_mode(self, mode):
+        """mode: 'off' | 'joint' | 'cartesian'. Sends the CST enter/leave command."""
+        m = {"off": 0, "joint": 1, "cartesian": 2, "cart": 2}.get(str(mode).lower(), 0)
+        if m == 0:
+            self.send_command(CMD_IMPEDANCE_OFF)
+        else:
+            self.send_command(CMD_IMPEDANCE_ON, frame=m)
+        return m
+
+    # ---- v3: learned-policy setpoint stream ----
+    def read_policy(self):
+        p = self.blk.policy
+        return dict(enabled=bool(p.enabled), seq_count=int(p.seq_count),
+                    delta_pose=[float(x) for x in p.delta_pose],
+                    rate_hz=float(p.rate_hz), watchdog_ms=float(p.watchdog_ms),
+                    max_step=[float(x) for x in p.max_step],
+                    rt_seq=int(p.rt_seq), interventions=int(p.interventions),
+                    clamped=bool(p.clamped), stale=bool(p.stale))
+
+    def write_policy_action(self, delta_pose, t_write=None):
+        """Publish one policy action: delta TCP pose [dx,dy,dz,drx,dry,drz] in the TOOL frame."""
+        import time as _t
+        p = self.blk.policy
+        e = int(p.pol_seq) & ~1
+        p.pol_seq = e | 1
+        for i, v in enumerate(list(delta_pose)[:6]):
+            p.delta_pose[i] = float(v)
+        p.t_write = float(t_write if t_write is not None else _t.monotonic())
+        p.seq_count = (int(p.seq_count) + 1) & 0xFFFFFFFF
+        p.pol_seq = (e | 1) + 1
+        return int(p.seq_count)
+
+    def configure_policy(self, max_step=None, watchdog_ms=None, rate_hz=None):
+        p = self.blk.policy
+        if max_step is not None:
+            for i, v in enumerate(list(max_step)[:6]):
+                p.max_step[i] = float(v)
+        if watchdog_ms is not None:
+            p.watchdog_ms = float(watchdog_ms)
+        if rate_hz is not None:
+            p.rate_hz = float(rate_hz)
+        return self.read_policy()
+
+    def set_policy_enabled(self, on):
+        self.send_command(CMD_POLICY_ON if on else CMD_POLICY_OFF)
+        return bool(on)
 
     # ---- v2: digital / analog I/O ----
     def read_io(self):

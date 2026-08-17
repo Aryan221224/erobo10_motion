@@ -33,6 +33,7 @@
 #include "erm/tcp.hpp"
 #include "erm/dynamics.hpp"
 #include "erm/contact.hpp"
+#include "erm/impedance.hpp"
 #include "erm/collision.hpp"
 #include "erm/safety.hpp"
 using namespace erm;
@@ -291,6 +292,9 @@ int main(int argc,char**argv){
     double tempv[NUM_AXES]={0},currv[NUM_AXES]={0},voltv[NUM_AXES]={0},tmeasv[NUM_AXES]={0}; uint32_t brakev[NUM_AXES]={0};
     ContactDetector contact_det; bool contact_stop=false; int contact_joint_pub=0;
     JArr qa{},qda{},qda_prev{};
+    // ---- impedance (CST) control state --------------------------------------
+    uint32_t imp_mode=IMP_OFF; ImpedanceGains ig; FrictionParams ifp; bool imp_fric=false;
+    JArr q_post{}; JArr tau_imp{}; bool imp_clamped=false; bool imp_prev=false;
     uint8_t mode_have[NUM_AXES],mode_wrote[NUM_AXES];
     for(int i=0;i<NUM_AXES;i++){ uint8_t m0=use_csp?MODE_CSP:MODE_CSV; mode_have[i]=m0; mode_wrote[i]=m0; }
     bool fd_prev=false; int dbg=0;
@@ -338,6 +342,10 @@ int main(int argc,char**argv){
             else if(c.type==CMD_FREEDRIVE_ON){ freedrive=true; want_enable=true; coll_stop=false; contact_stop=false; }
             else if(c.type==CMD_FREEDRIVE_OFF) freedrive=false;
             else if(c.type==CMD_ECAT_RESET) ecat_reinit();
+            else if(c.type==CMD_IMPEDANCE_ON){ imp_mode=(c.frame==2u)?IMP_CART:IMP_JOINT; q_post=qa;
+                std::printf("[ecat] IMPEDANCE ON (%s) -> CST torque mode\n", imp_mode==IMP_CART?"Cartesian":"joint"); }
+            else if(c.type==CMD_IMPEDANCE_OFF){ imp_mode=IMP_OFF;
+                std::printf("[ecat] IMPEDANCE OFF -> position hold\n"); }
             else if(c.type==CMD_SET_COLLISION){ coll_on=(c.frame!=0); if(!coll_on) coll_stop=false; std::printf("[ecat] collision monitor %s\n", coll_on?"ENABLED":"DISABLED"); }
             else if(c.type==CMD_SET_SIGN){                        // per-joint direction sign (+1/-1), applied LIVE
                 for(int i=0;i<NUM_AXES;i++) JOINT_SIGN[i]=(c.target_q[i]<0.0?-1.0:1.0);
@@ -368,8 +376,39 @@ int main(int argc,char**argv){
         bool en=want_enable&&!estopped&&!drive_latched;
         bool fd=freedrive&&en;
 
-        // runtime CSV<->CST mode switch (freedrive) -- only writes on a change, so no SDO traffic normally
-        uint8_t want_mode=fd?MODE_CST:(use_csp?MODE_CSP:MODE_CSV);
+        // ---- impedance parameters (hot-reloadable; controller writes the region) ----
+        { ImpedanceRegion ir{}; if(seqRead(blk->imp.imp_seq,[&]{ ir=blk->imp; })){
+            for(int i=0;i<SJ;++i){ if(ir.kp[i]>0) ig.kp[i]=ir.kp[i]; if(ir.kd[i]>0) ig.kd[i]=ir.kd[i];
+                ifp.fc[i]=ir.fric_fc[i]; ifp.fv[i]=ir.fric_fv[i]; ifp.fs[i]=ir.fric_fs[i]; ifp.vs[i]=ir.fric_vs[i];
+                q_post[i]=ir.q_posture[i]; }
+            for(int i=0;i<6;++i){ if(ir.kx[i]>0) ig.kx[i]=ir.kx[i]; if(ir.dx[i]>0) ig.dx[i]=ir.dx[i]; }
+            if(ir.tau_frac>0) ig.tau_frac=ir.tau_frac; if(ir.lambda>0) ig.lambda=ir.lambda;
+            if(ir.k_null>0) ig.k_null=ir.k_null; if(ir.d_null>0) ig.d_null=ir.d_null;
+            if(ir.fric_eps>0) ifp.eps=ir.fric_eps; imp_fric=(ir.fric_on!=0); } }
+        // Impedance runs in CST. Compute once per cycle from the PREVIOUS cycle's
+        // measured state (1 ms old -- standard for a 1 kHz servo loop); the per-axis
+        // loop below only converts to drive units and writes 0x6071.
+        bool imp=(imp_mode!=IMP_OFF)&&en&&!fd;
+        if(imp){
+            double pay=c.payload>0?c.payload:0.0;
+            Vec3a cogv{c.payload_cog[0],c.payload_cog[1],c.payload_cog[2]};
+            JArr q_d=qa, qd_d{};
+            if(got&&sp.valid){ for(int i=0;i<SJ;++i){ q_d[i]=sp.q_cmd[i]; qd_d[i]=sp.qd_cmd[i]; } }
+            if(imp_mode==IMP_CART){
+                Mat4 Td=forwardKinematics(q_d)*toolTransform(); std::array<double,6> vd{};
+                tau_imp=cartesianImpedanceTorque(qa,qda,Td.pos(),Td.rot(),vd,ig,toolTransform(),
+                                                 &q_post,pay,cogv,imp_fric?&ifp:nullptr);
+            } else {
+                tau_imp=jointImpedanceTorque(qa,qda,q_d,qd_d,ig,pay,cogv,imp_fric?&ifp:nullptr);
+            }
+            { JArr chk=tau_imp; imp_clamped=clampTorques(chk,ig.tau_frac); }
+        } else { tau_imp=JArr{}; imp_clamped=false; }
+        if(imp&&!imp_prev) std::printf("[ecat] impedance engaged: streaming 0x6071 target torque\n");
+        if(!imp&&imp_prev) std::printf("[ecat] impedance released\n");
+        imp_prev=imp;
+
+        // runtime CSV<->CST mode switch (freedrive + impedance) -- only writes on a change, so no SDO traffic normally
+        uint8_t want_mode=(fd||imp)?MODE_CST:(use_csp?MODE_CSP:MODE_CSV);
         for(int i=0;i<NUM_AXES;i++){ if(!sdo_mode[i])continue;
             ec_request_state_t rs=ecrt_sdo_request_state(sdo_mode[i]);
             if(rs==EC_REQUEST_SUCCESS) mode_have[i]=mode_wrote[i];
@@ -415,6 +454,21 @@ int main(int argc,char**argv){
                 case STATE_OPERATION_ENABLED:{
                     if(!en){ EC_WRITE_S32(domain1_pd+pdo[i].target_velocity,0); EC_WRITE_S16(domain1_pd+pdo[i].target_torque,0); cw=CW_SWITCH_ON; break; }
                     if(fd){ EC_WRITE_S16(domain1_pd+pdo[i].target_torque,0); EC_WRITE_S32(domain1_pd+pdo[i].target_velocity,0); cw=CW_ENABLE_OPERATION; break; }
+                    if(imp){
+                        // CST (mode 10): stream the impedance torque. 0x6071 is in per-mille of
+                        // rated torque; this codebase's Nm <-> %-of-rated convention uses
+                        // jointEffortMax() as the reference (same as the 0x6077 read path at the
+                        // telemetry site). CHECK 0x6076 (motor rated torque) on real hardware and
+                        // correct RATED here if the drive reports a different reference.
+                        const double* eff=jointEffortMax();
+                        double per_mille=1000.0*tau_imp[i]/(eff[i]>1e-9?eff[i]:1.0);
+                        double raw=MOTOR_DIR[i]*JOINT_SIGN[i]*per_mille;
+                        if(raw> 32000.0) raw= 32000.0;
+                        if(raw<-32000.0) raw=-32000.0;              // hard rail well inside int16
+                        EC_WRITE_S16(domain1_pd+pdo[i].target_torque,(int16_t)raw);
+                        EC_WRITE_S32(domain1_pd+pdo[i].target_velocity,0);
+                        cw=CW_ENABLE_OPERATION; break;
+                    }
                     int32_t targetCounts=(int32_t)(enc_rad/TWO_PI*ENCODER_RES);
                     if(use_csp){
                         // CSP (mode 8): stream the jerk-limited setpoint; the DRIVE closes its own

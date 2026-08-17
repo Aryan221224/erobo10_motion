@@ -18,6 +18,8 @@
 #include "erm/tcp.hpp"
 #include "erm/dynamics.hpp"
 #include "erm/contact.hpp"
+#include "erm/impedance.hpp"
+#include "erm/policy_rt.hpp"
 #include <cstdlib>
 #include "erm/collision.hpp"
 #include "erm/safety.hpp"
@@ -80,6 +82,25 @@ int main(int argc, char** argv) {
     uint32_t last_cmd=blk->cmd.cmd_seq;
     uint32_t estop_ctr=blk->cmd.estop_req, reset_ctr=blk->cmd.reset_req;   // edge counters
     JArr qcmd=h, qda_prev{};
+    // ---- impedance (CST) mode ------------------------------------------------
+    // The SIM integrates the commanded torque through a diagonal inertia estimate:
+    //   M qdd + C + G = tau,  and tau already contains G, so  qdd ~= Mdiag^-1 (Kp e + Kd edot).
+    // That reproduces the closed-loop spring-mass-damper behaviour faithfully enough
+    // to develop and test against; Isaac Sim (sim/isaac/) is the high-fidelity plant.
+    uint32_t imp_mode=IMP_OFF; ImpedanceGains ig; FrictionParams ifp; bool imp_fric=false;
+    JArr q_imp=h, qd_imp{}, q_post=h; JArr Mdiag{};
+    // ---- learned-policy execution (Phase 4) ---------------------------------
+    // The policy proposes small tool-frame deltas at 20-60 Hz; PolicyGuard clamps,
+    // interpolates and watchdogs them, and the impedance law turns the resulting
+    // equilibrium pose into torque. The safety monitor below is independent of all
+    // of it and can veto -- which is what makes deploying an uncertifiable policy
+    // defensible in the first place.
+    PolicyGuard pguard; pguard.reset(0.0);
+    bool policy_on=false; Mat4 T_eq=Mat4::identity(); bool T_eq_valid=false;
+    uint32_t pol_interventions=0;
+    { JArr z{}; for(int i=0;i<SJ;++i){ JArr e{}; e[i]=1.0;                 // column i of M at home
+        auto ti=inverseDynamics(h,z,e), t0=inverseDynamics(h,z,z);
+        Mdiag[i]=ti[i]-t0[i]; if(Mdiag[i]<1e-3) Mdiag[i]=1e-3; } }
     while (g_run) {
         CmdRegion c{}; if(!seqRead(blk->cmd.cmd_seq, [&]{ c=blk->cmd; })) c.cmd_seq=last_cmd;  // failed read: keep last (no phantom edges)
         if (c.estop_req!=estop_ctr){ estop_ctr=c.estop_req; hal.estop(); }
@@ -93,20 +114,105 @@ int main(int argc, char** argv) {
             else if (c.type==CMD_ECAT_RESET) { hal.resetEstop(); coll_stop=false; std::printf("[control] EtherCAT re-init (sim: cleared faults/estop)\n"); }
             else if (c.type==CMD_SET_COLLISION){ coll_on=(c.frame!=0); if(!coll_on) coll_stop=false; std::printf("[control] collision monitor %s\n", coll_on?"ENABLED":"DISABLED"); }
             else if (c.type==CMD_SET_CONTACT){ if(c.contact_test!=0){ poke_cnt=300; poke_joint=(int)c.contact_test-1; std::printf("[control] sim contact poke on J%d\n", (int)c.contact_test); } }
+            else if (c.type==CMD_IMPEDANCE_ON){
+                imp_mode=(c.frame==2u)?IMP_CART:IMP_JOINT;
+                JArr m=hal.position(); q_imp=m; qd_imp=JArr{};             // seed at the measured pose: bump-free entry
+                std::printf("[control] impedance ON (%s)\n", imp_mode==IMP_CART?"Cartesian":"joint"); }
+            else if (c.type==CMD_IMPEDANCE_OFF){
+                imp_mode=IMP_OFF; policy_on=false; std::printf("[control] impedance OFF (position hold)\n"); }
+            else if (c.type==CMD_POLICY_ON){
+                if(imp_mode==IMP_OFF){ std::printf("[control] policy REFUSED: impedance must be ON first\n"); }
+                else { policy_on=true; T_eq_valid=false; pguard.reset(t);
+                       // The RT layer -- not the policy process -- owns the armed flag.
+                       // A policy cannot arm itself; it can only be armed by a command
+                       // that came through the normal command path.
+                       seqWrite(blk->policy.rt_seq,[&]{ blk->policy.enabled=1u;
+                           blk->policy.interventions=0u; blk->policy.stale=0u; blk->policy.clamped=0u; });
+                       std::printf("[control] policy stream ARMED (guarded: clamp + watchdog + safety veto)\n"); } }
+            else if (c.type==CMD_POLICY_OFF){
+                policy_on=false;
+                seqWrite(blk->policy.rt_seq,[&]{ blk->policy.enabled=0u; });
+                std::printf("[control] policy stream disarmed (holding last safe pose)\n"); }
         }
+        // ---- impedance parameters (hot-reloadable; controller writes the region) ----
+        { ImpedanceRegion ir{}; if(seqRead(blk->imp.imp_seq,[&]{ ir=blk->imp; })){
+            for(int i=0;i<SJ;++i){ ig.kp[i]=ir.kp[i]>0?ir.kp[i]:ig.kp[i]; ig.kd[i]=ir.kd[i]>0?ir.kd[i]:ig.kd[i];
+                ifp.fc[i]=ir.fric_fc[i]; ifp.fv[i]=ir.fric_fv[i]; ifp.fs[i]=ir.fric_fs[i]; ifp.vs[i]=ir.fric_vs[i];
+                q_post[i]=ir.q_posture[i]; }
+            for(int i=0;i<6;++i){ if(ir.kx[i]>0) ig.kx[i]=ir.kx[i]; if(ir.dx[i]>0) ig.dx[i]=ir.dx[i]; }
+            if(ir.tau_frac>0) ig.tau_frac=ir.tau_frac; if(ir.lambda>0) ig.lambda=ir.lambda;
+            if(ir.k_null>0) ig.k_null=ir.k_null; if(ir.d_null>0) ig.d_null=ir.d_null;
+            if(ir.fric_eps>0) ifp.eps=ir.fric_eps; imp_fric=(ir.fric_on!=0); } }
         if (want_enable) hal.enable(); else hal.disable();
         hal.setFreedrive(freedrive && want_enable);
 
         SpRegion sp{}; bool got=seqRead(blk->sp.sp_seq, [&]{ sp=blk->sp; });
         bool en = hal.isEnabled();
         bool fd = freedrive && en;
-        if (en && !fd) { if (got && sp.valid) {
+        bool imp_active = (imp_mode!=IMP_OFF) && en && !fd;
+        double imp_tau_pub[SJ]={0}; bool imp_clamped=false;
+        if (imp_active) {
+            // Equilibrium = the planner setpoint, so programmed motion still runs --
+            // but COMPLIANTLY: contact deflects the arm off the path instead of
+            // fighting it, which is the whole point of torque mode.
+            JArr q_d=q_imp, qd_d{};
+            if (got && sp.valid) { for(int i=0;i<SJ;++i){ q_d[i]=sp.q_cmd[i]; qd_d[i]=sp.qd_cmd[i]; } }
+            JArr qm=hal.position(), qdm=qda_prev;      // measured pos + last cycle's velocity (as on real HW)
+            JArr tau_imp;
+            // ---- learned policy: guarded delta -> equilibrium TCP pose ----
+            PolicyStep pstep;
+            if (policy_on && imp_mode==IMP_CART) {
+                PolicyRegion pr{}; seqRead(blk->policy.pol_seq,[&]{ pr=blk->policy; });
+                bool safety_ok = !safety_stop && !contact_stop && !coll_stop && !hal.isEstopped();
+                pstep = pguard.step(pr, t, dt, safety_ok);
+                if (!T_eq_valid) { T_eq = forwardKinematics(qm)*toolTransform(); T_eq_valid=true; }
+                if (pstep.active) {
+                    // delta is in the TOOL frame: translate along, rotate about, the tool axes
+                    Mat3 R=T_eq.rot();
+                    Vec3 dp = R*Vec3{pstep.delta[0],pstep.delta[1],pstep.delta[2]};
+                    Mat3 dR = rotVecToMat3(Vec3{pstep.delta[3],pstep.delta[4],pstep.delta[5]});
+                    T_eq = Mat4::fromRotTrans(R*dR, T_eq.pos()+dp);
+                }
+                pol_interventions = pguard.interventions();
+                seqWrite(blk->policy.rt_seq,[&]{ PolicyRegion& o=blk->policy;
+                    o.interventions=pol_interventions; o.clamped=pstep.clamped?1u:0u;
+                    o.stale=pstep.stale?1u:0u; });
+            }
+            if (imp_mode==IMP_CART) {
+                Mat4 Td = (policy_on && T_eq_valid) ? T_eq
+                                                    : forwardKinematics(q_d)*toolTransform();  // equilibrium TCP pose
+                std::array<double,6> vd{};
+                tau_imp=cartesianImpedanceTorque(qm,qdm,Td.pos(),Td.rot(),vd,ig,toolTransform(),
+                                                 &q_post,c.payload>0?c.payload:0.0,
+                                                 Vec3a{c.payload_cog[0],c.payload_cog[1],c.payload_cog[2]},
+                                                 imp_fric?&ifp:nullptr);
+            } else {
+                tau_imp=jointImpedanceTorque(qm,qdm,q_d,qd_d,ig,c.payload>0?c.payload:0.0,
+                                             Vec3a{c.payload_cog[0],c.payload_cog[1],c.payload_cog[2]},
+                                             imp_fric?&ifp:nullptr);
+            }
+            { JArr chk=tau_imp; imp_clamped=clampTorques(chk,ig.tau_frac); }
+            // plant: qdd = Mdiag^-1 (tau - gravity); tau already contains gravity
+            JArr tg=gravityTorque(qm,c.payload>0?c.payload:0.0,
+                                  Vec3a{c.payload_cog[0],c.payload_cog[1],c.payload_cog[2]});
+            const double* Vm=jointVelMax();
+            for (int i=0;i<SJ;++i){
+                imp_tau_pub[i]=tau_imp[i];
+                double qdd=(tau_imp[i]-tg[i])/Mdiag[i];
+                qd_imp[i]+=qdd*dt;
+                if(qd_imp[i]> Vm[i]) qd_imp[i]= Vm[i];
+                if(qd_imp[i]<-Vm[i]) qd_imp[i]=-Vm[i];             // never exceed rated speed, even under torque
+                q_imp[i]+=qd_imp[i]*dt;
+                qcmd[i]=q_imp[i];
+            }
+        }
+        else if (en && !fd) { if (got && sp.valid) {
             // setpoint sanity clamp: never step more than 2x rated speed in one cycle,
             // whatever the upstream fault (torn read, planner glitch, bad IPC data).
             const double* Vm=jointVelMax();
             for (int i=0;i<SJ;++i){ double lim=2.0*Vm[i]*dt, d=sp.q_cmd[i]-qcmd[i];
                 if(d> lim) d= lim; if(d<-lim) d=-lim; qcmd[i]+=d; } } }
-        else           { JArr m=hal.position(); for (int i=0;i<SJ;++i) qcmd[i]=m[i]; }
+        else           { JArr m=hal.position(); for (int i=0;i<SJ;++i) qcmd[i]=m[i]; q_imp=m; qd_imp=JArr{}; }
 
         JArr qa, qda; hal.cycle(qcmd, qa, qda, dt);
         JArr qdd_est; for (int i=0;i<SJ;++i) qdd_est[i]=(qda[i]-qda_prev[i])/dt; qda_prev=qda;
@@ -178,6 +284,7 @@ int main(int argc, char** argv) {
             s.safety_zone=(uint32_t)sm.zone; s.safety_code=safety_code_l; s.safety_stop=safety_stop?1:0;
             s.speed_pct=(uint32_t)(0.5+100.0*(sp.valid?sp.speed_scale:1.0));
             s.loop_jitter_us=jit_pub; s.loop_overruns=overruns;
+            if(imp_active) for(int i=0;i<SJ;++i) s.torque[i]=imp_tau_pub[i];   // publish the COMMANDED torque in CST
             setCStr(s.status,sizeof(s.status),
                     mode==MODE_ESTOP?"ESTOP":mode==MODE_FREEDRIVE?"FREEDRIVE":mode==MODE_HOLD?"DISABLED":mode==MODE_MOVING?"MOVING":"IDLE");
         });

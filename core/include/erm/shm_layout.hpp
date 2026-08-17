@@ -18,7 +18,7 @@
 namespace erm {
 
 constexpr uint32_t SHM_MAGIC = 0x45524F31;   // 'ERO1'
-constexpr uint32_t SHM_VERSION = 2;
+constexpr uint32_t SHM_VERSION = 3;   // v3 appends ImpedanceRegion + PolicyRegion
 constexpr int SJ = 6;                         // joints (kept independent of NJ for the wire)
 
 // Goal types (UI -> ik_solver).
@@ -44,6 +44,12 @@ enum CmdType : uint32_t {
     CMD_SET_SIGN      = 18,  // set per-joint direction sign (+1/-1) LIVE; carries the 6 signs in target_q[6]
     CMD_PAUSE         = 19,  // feed-hold: decelerate to a stop ON the path and hold (resumable, no replan)
     CMD_RESUME        = 20,  // release a feed-hold: ramp velocity back up along the SAME trajectory
+    // --- v3: torque-mode compliance + learned-policy execution ---
+    CMD_SET_IMPEDANCE = 21,  // load gains/friction from ImpedanceRegion (no mode change)
+    CMD_IMPEDANCE_ON  = 22,  // enter CST impedance control (frame: 1 = joint, 2 = Cartesian)
+    CMD_IMPEDANCE_OFF = 23,  // leave impedance control, return to position hold (CSP)
+    CMD_POLICY_ON     = 24,  // arm the learned-policy setpoint stream (requires impedance ON)
+    CMD_POLICY_OFF    = 25,  // disarm the policy stream; RT layer holds the last safe pose
 };
 
 // Move types planner understands (ik_solver -> motion_planner).
@@ -193,6 +199,49 @@ struct IoRegion {
     double   ai[2];           // analog inputs [V]
 };
 
+// v3: impedance (CST) control parameters. Controller writes; control_node reads.
+// Appended at the end of the block so every pre-existing region keeps its offset.
+struct ImpedanceRegion {
+    uint32_t imp_seq;         // seqlock
+    uint32_t mode;            // ImpMode: 0 off, 1 joint, 2 Cartesian
+    double   kp[SJ];          // joint stiffness [Nm/rad]
+    double   kd[SJ];          // joint damping   [Nm s/rad]
+    double   kx[6];           // Cartesian stiffness, TOOL frame: xyz [N/m], rpy [Nm/rad]
+    double   dx[6];           // Cartesian damping,   TOOL frame
+    double   k_null, d_null;  // nullspace posture gains
+    double   q_posture[SJ];   // nullspace posture target [rad]
+    double   tau_frac;        // torque clamp as a fraction of the effort limit (CONTROL limit)
+    double   lambda;          // damped-pseudo-inverse damping for the nullspace projector
+    double   fric_fc[SJ];     // identified Coulomb friction [Nm]      (sysid/ writes these)
+    double   fric_fv[SJ];     // identified viscous friction [Nm s/rad]
+    double   fric_fs[SJ];     // identified Stribeck amplitude [Nm]
+    double   fric_vs[SJ];     // identified Stribeck velocity [rad/s]
+    double   fric_eps;        // smooth-sign width [rad/s]
+    uint32_t fric_on;         // 1 = apply friction compensation
+    uint32_t clamped;         // control_node reports: last cycle hit the torque clamp
+};
+
+// v3: learned-policy setpoint stream. The policy process (Python, 20-60 Hz) writes
+// delta TCP poses; the 1 kHz RT layer interpolates, clamps and applies them under
+// the impedance law. The INDEPENDENT safety monitor still runs on measured state
+// and can latch a protective stop that the policy cannot override.
+struct PolicyRegion {
+    uint32_t pol_seq;         // seqlock (policy writes)
+    uint32_t enabled;         // 1 = policy stream armed (set by CMD_POLICY_ON)
+    uint32_t seq_count;       // monotonic write counter -- RT uses it to detect staleness
+    uint32_t _pad0;
+    double   t_write;         // policy clock at write [s] (diagnostic)
+    double   delta_pose[6];   // commanded delta TCP: dx,dy,dz [m], drx,dry,drz [rad], TOOL frame
+    double   rate_hz;         // nominal policy rate (informational)
+    double   max_step[6];     // per-axis clamp applied by the RT layer (m / rad)
+    double   watchdog_ms;     // liveness timeout; RT holds + decays to safe state past this
+    // --- RT layer -> policy feedback ---
+    uint32_t rt_seq;          // RT bumps each time it consumes a command
+    uint32_t interventions;   // safety-monitor interventions since arming
+    uint32_t clamped;         // 1 = the last command was clamped by the RT layer
+    uint32_t stale;           // 1 = watchdog fired (policy not writing)
+};
+
 struct ShmBlock {
     uint32_t magic;
     uint32_t version;
@@ -203,6 +252,8 @@ struct ShmBlock {
     PathRegion path;
     SafetyRegion safety;
     IoRegion io;
+    ImpedanceRegion imp;      // v3
+    PolicyRegion policy;      // v3
 };
 #pragma pack(pop)
 

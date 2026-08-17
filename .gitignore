@@ -23,3 +23,11 @@ Aryan_Singh_CV.pdf
 Aryan_Singh_CV.docx
 reports/
 CLAUDE_FABLE5_PROMPT.md
+
+# python caches in the new packages
+sysid/__pycache__/
+policy/__pycache__/
+sim/isaac/__pycache__/
+sim/isaac_lab/__pycache__/
+run/sysid/
+sim/isaac/*.usd
